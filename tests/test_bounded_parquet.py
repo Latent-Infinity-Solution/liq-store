@@ -307,12 +307,20 @@ class _LoggedPinnedIO:
             self.event("hash")
             return real_sha256(payload)
 
-        for name in ("open", "close", "fstat", "stat", "read"):
-            self.stack.enter_context(
-                patch.object(self.module.os, name, side_effect=getattr(self, name))
-            )
+        source_os = SimpleNamespace(
+            O_RDONLY=os.O_RDONLY,
+            O_DIRECTORY=os.O_DIRECTORY,
+            O_NOFOLLOW=os.O_NOFOLLOW,
+            O_NONBLOCK=os.O_NONBLOCK,
+            open=self.open,
+            close=self.close,
+            fstat=self.fstat,
+            stat=self.stat,
+            read=self.read,
+        )
+        self.stack.enter_context(patch.object(self.module, "os", source_os))
         self.stack.enter_context(
-            patch.object(self.module.hashlib, "sha256", side_effect=observed_hash)
+            patch.object(self.module, "hashlib", SimpleNamespace(sha256=observed_hash))
         )
         return self
 
@@ -4267,9 +4275,11 @@ class _EnvelopeLoggedIO(_LoggedPinnedIO):
                 side_effect=AssertionError("sequential payload read forbidden"),
             )
         )
+        source_hashlib = SimpleNamespace(sha256=hashlib.sha256)
+        self.stack.enter_context(patch.object(self.module, "hashlib", source_hashlib))
         self.stack.enter_context(
             patch.object(
-                self.module.hashlib,
+                source_hashlib,
                 "sha256",
                 side_effect=AssertionError("partial source hash forbidden"),
             )
