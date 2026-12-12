@@ -10,12 +10,19 @@ import stat
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal, cast
 from unittest.mock import patch
+
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
 
 from liq.store import bounded_parquet
 from liq.store.bounded_parquet import (
@@ -27,6 +34,16 @@ from liq.store.bounded_parquet import (
     read_pinned_parquet,
 )
 from liq.store.exceptions import DataCorruptionError, StorageError
+from liq.store.timestamp_metadata import (
+    PinnedParquetFile,
+    TimestampFileMetadata,
+    TimestampMetadataRefused,
+    TimestampRowGroupMetadata,
+    inspect_timestamp_metadata,
+)
+
+# Harness digests must not route through a sibling environment's patched hashlib.sha256 trap.
+_HARNESS_SHA256 = hashlib.sha256
 
 
 class ParquetProjectionTests(unittest.TestCase):
@@ -138,6 +155,12 @@ class ReadRefusalTests(unittest.TestCase):
             row_groups=1,
             total_uncompressed_bytes=1,
             completed_ns=1,
+            decoder="pyarrow==0.0.0-UNIT",
+            memory_basis="UNENFORCED_PINNED_INPUT",
+        )
+        self.assertEqual(
+            (receipt.decoder, receipt.memory_basis),
+            ("pyarrow==0.0.0-UNIT", "UNENFORCED_PINNED_INPUT"),
         )
         result = PinnedParquetRead(
             frame=None,  # type: ignore[arg-type]
@@ -161,28 +184,148 @@ class ReadRefusalTests(unittest.TestCase):
 
     def test_unsupported_mode_refuses_before_clock_or_filesystem_callbacks(self) -> None:
         def unexpected_clock_call() -> int:
-            self.fail("clock callback must not run for the unsupported mode")
+            self.fail("clock callback must not run for an input-decidable refusal")
 
+        root = Path("/unused-root")
+        identity = PinnedParquetFile("neutral.parquet", "a" * 64)
+        # The declared extent (epoch) lies outside the projection interval: narrower is unsupported.
+        outside = TimestampFileMetadata(identity, 1, (TimestampRowGroupMetadata(0, 1, 0, 0),))
+        two_rows = TimestampFileMetadata(identity, 2, (TimestampRowGroupMetadata(0, 2, 0, 0),))
+        two_groups = TimestampFileMetadata(
+            identity,
+            2,
+            (TimestampRowGroupMetadata(0, 1, 0, 0), TimestampRowGroupMetadata(1, 1, 0, 0)),
+        )
+        cases: tuple[tuple[str, Path, object, object, object, str], ...] = (
+            ("extent-outside", root, outside, self.projection, self.limits, "unsupported_mode"),
+            (
+                "expected-record",
+                root,
+                self.expected,
+                self.projection,
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "projection-record",
+                root,
+                outside,
+                SimpleNamespace(),
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "limits-record",
+                root,
+                outside,
+                self.projection,
+                SimpleNamespace(),
+                "invalid_contract",
+            ),
+            (
+                "relative-root",
+                Path("unused-root"),
+                outside,
+                self.projection,
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "noncanonical-path",
+                root,
+                replace(outside, identity=PinnedParquetFile("../neutral.parquet", "a" * 64)),
+                self.projection,
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "malformed-digest",
+                root,
+                replace(outside, identity=PinnedParquetFile("neutral.parquet", "A" * 64)),
+                self.projection,
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "groups-record",
+                root,
+                replace(
+                    outside,
+                    row_groups=cast(
+                        tuple[TimestampRowGroupMetadata, ...], list(outside.row_groups)
+                    ),
+                ),
+                self.projection,
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "group-record",
+                root,
+                replace(outside, row_groups=(TimestampRowGroupMetadata(1, 1, 0, 0),)),
+                self.projection,
+                self.limits,
+                "invalid_contract",
+            ),
+            (
+                "group-sum",
+                root,
+                replace(two_rows, row_groups=outside.row_groups),
+                self.projection,
+                replace(self.limits, max_decoded_rows=2, max_output_rows=2),
+                "invalid_contract",
+            ),
+            ("decoded-rows", root, two_rows, self.projection, self.limits, "resource_limit"),
+            (
+                "output-rows",
+                root,
+                two_rows,
+                self.projection,
+                replace(self.limits, max_decoded_rows=2),
+                "resource_limit",
+            ),
+            (
+                "no-row-groups",
+                root,
+                replace(outside, row_groups=()),
+                self.projection,
+                self.limits,
+                "resource_limit",
+            ),
+            (
+                "excess-row-groups",
+                root,
+                two_groups,
+                self.projection,
+                replace(self.limits, max_decoded_rows=2, max_output_rows=2),
+                "resource_limit",
+            ),
+        )
         with (
             patch.object(Path, "open", side_effect=AssertionError("open called")) as open_mock,
             patch.object(Path, "stat", side_effect=AssertionError("stat called")) as stat_mock,
             patch.object(
                 Path, "read_bytes", side_effect=AssertionError("read called")
             ) as read_mock,
-            self.assertRaises(PinnedReadRefused) as raised,
+            patch.object(os, "open", side_effect=AssertionError("os.open called")) as os_open,
+            patch.object(os, "stat", side_effect=AssertionError("os.stat called")) as os_stat,
+            patch.object(os, "fstat", side_effect=AssertionError("os.fstat called")) as os_fstat,
+            patch.object(os, "read", side_effect=AssertionError("os.read called")) as os_read,
         ):
-            read_pinned_parquet(
-                Path("unused-root"),
-                self.expected,
-                self.projection,
-                self.limits,
-                clock_ns=unexpected_clock_call,
-            )
+            for name, supplied_root, expected, projection, limits, reason in cases:
+                with self.subTest(case=name), self.assertRaises(PinnedReadRefused) as raised:
+                    # Deliberately ill-typed records exercise the runtime contract checks.
+                    read_pinned_parquet(
+                        supplied_root,
+                        cast(TimestampFileMetadata, expected),
+                        cast(ParquetProjection, projection),
+                        cast(PinnedReadLimits, limits),
+                        clock_ns=unexpected_clock_call,
+                    )
+                self.assertEqual(raised.exception.reason_code, reason, name)
 
-        self.assertEqual(raised.exception.reason_code, "unsupported_mode")
-        open_mock.assert_not_called()
-        stat_mock.assert_not_called()
-        read_mock.assert_not_called()
+        for trap in (open_mock, stat_mock, read_mock, os_open, os_stat, os_fstat, os_read):
+            trap.assert_not_called()
 
     def test_module_import_adds_no_backend_or_decoder_imports(self) -> None:
         code = """
@@ -215,7 +358,7 @@ class _LoggedPinnedIO:
         self.payload = b"neutral storage bytes"
         self.root = Path("/sandbox")
         self.relative_path = "nested/neutral.parquet"
-        self.digest = hashlib.sha256(self.payload).hexdigest()
+        self.digest = _HARNESS_SHA256(self.payload).hexdigest()
         self.events: list[str] = []
         self.open_paths: list[str] = []
         self.acquired: list[int] = []
@@ -8509,7 +8652,7 @@ class LiveSourceHeaderTests(unittest.TestCase):
     def io_for(self, payload: bytes) -> _EnvelopeLoggedIO:
         io = _EnvelopeLoggedIO()
         io.payload = payload
-        io.digest = hashlib.sha256(payload).hexdigest()
+        io.digest = _HARNESS_SHA256(payload).hexdigest()
         io.before = io.metadata()
         io.after = io.metadata()
         io.located = io.metadata()
@@ -11683,3 +11826,493 @@ class SequentialOwnedPageTests(unittest.TestCase):
             self.assertIs(result.summary, summary)
             self.assert_level_only_delta(env, before, work=36, levels=16)
             self.assertEqual(owner.finish(body).data_positions, 8)
+
+
+# Pinned whole-buffer read. UNIT/TEST-ONLY: every source below is written to pytest tmp_path from
+# identity values (timestamps 0..n-1 ns from the epoch, int64 identity ids); limits are TEST-ONLY.
+# Nothing here represents a real source's codec, encoding or profile.
+
+_UNIT_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_UNIT_PROJECTION = ParquetProjection(
+    ("timestamp", "unit_id"), _UNIT_EPOCH, _UNIT_EPOCH + timedelta(seconds=1)
+)
+_UNIT_RESULT_FIELDS = ("frame", "identity", "receipt", "projection", "complete")
+
+
+def _unit_limits(**changes: int) -> PinnedReadLimits:
+    limits = PinnedReadLimits(
+        max_source_size_bytes=65536,
+        max_total_read_bytes=65536,
+        max_source_opens=64,
+        max_decoded_rows=64,
+        max_output_rows=64,
+        max_row_groups=4,
+        max_row_group_uncompressed_bytes=65536,
+        max_total_uncompressed_bytes=65536,
+        batch_rows=2,
+        deadline_ns=10**18,
+    )
+    return replace(limits, **changes)
+
+
+@dataclass(frozen=True)
+class _UnitSource:
+    root: Path
+    path: Path
+    expected: TimestampFileMetadata
+    timestamps: tuple[int, ...]
+    unit_ids: tuple[int, ...]
+
+
+def _unit_declaration(
+    identity: PinnedParquetFile, rows: int, group_rows: int
+) -> TimestampFileMetadata:
+    groups = tuple(
+        TimestampRowGroupMetadata(
+            index, group_rows, index * group_rows, (index + 1) * group_rows - 1
+        )
+        for index in range(rows // group_rows)
+    )
+    return TimestampFileMetadata(identity, rows, groups)
+
+
+def _unit_source(
+    tmp_path: Path,
+    *,
+    nested: bool = False,
+    timezone_name: str | None = "UTC",
+    int96: bool = False,
+    name: str = "unit.parquet",
+) -> _UnitSource:
+    timestamps = unit_ids = tuple(range(6))
+    columns = {
+        "timestamp": pa.array(timestamps, type=pa.timestamp("ns", tz=timezone_name)),
+        "unit_id": pa.array(unit_ids, type=pa.int64()),
+    }
+    if nested:
+        columns["unit_nested"] = pa.array(
+            [[value] for value in unit_ids], type=pa.list_(pa.int64())
+        )
+    path = tmp_path / name
+    pq.write_table(pa.table(columns), path, row_group_size=3, use_deprecated_int96_timestamps=int96)
+    identity = PinnedParquetFile(name, _HARNESS_SHA256(path.read_bytes()).hexdigest())
+    if timezone_name == "UTC" and not int96:
+        expected = inspect_timestamp_metadata(
+            tmp_path, (identity,), max_files=1, max_file_bytes=65536, max_row_groups=4
+        )[0]
+        assert expected == _unit_declaration(identity, 6, 3)
+    else:
+        expected = _unit_declaration(identity, 6, 3)
+    return _UnitSource(tmp_path, path, expected, timestamps, unit_ids)
+
+
+class _UnitClock:
+    """TEST-ONLY monotonic readings 1, 2, 3, ...; once crossed, every reading is the deadline."""
+
+    def __init__(self, deadline: int = 10**18) -> None:
+        self.deadline = deadline
+        self.readings: list[int] = []
+        self.crossed = False
+
+    def __call__(self) -> int:
+        value = self.deadline if self.crossed else len(self.readings) + 1
+        self.readings.append(value)
+        return value
+
+
+def _spy_results(monkeypatch: pytest.MonkeyPatch, clock: _UnitClock) -> list[int]:
+    """Record the clock-reading count at every result construction."""
+    built: list[int] = []
+    real = bounded_parquet.PinnedParquetRead
+
+    def spy(
+        frame: pl.DataFrame,
+        identity: PinnedParquetFile,
+        receipt: PinnedReadReceipt,
+        projection: ParquetProjection,
+        complete: Literal[True],
+    ) -> PinnedParquetRead:
+        built.append(len(clock.readings))
+        return real(frame, identity, receipt, projection, complete)
+
+    monkeypatch.setattr(bounded_parquet, "PinnedParquetRead", spy)
+    return built
+
+
+def _trap_decoders(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    for owner, name in (
+        (pq.ParquetFile, "read"),
+        (pq.ParquetFile, "read_row_group"),
+        (pq.ParquetFile, "read_row_groups"),
+        (pq.ParquetFile, "iter_batches"),
+        (pq, "read_table"),
+    ):
+
+        def trap(*_args: object, _name: str = name, **_kwargs: object) -> None:
+            calls.append(_name)
+            raise AssertionError(f"decoder entry {_name} reached")
+
+        monkeypatch.setattr(owner, name, trap)
+    return calls
+
+
+def _read(source: _UnitSource, clock: _UnitClock, **changes: int) -> PinnedParquetRead:
+    return read_pinned_parquet(
+        source.root, source.expected, _UNIT_PROJECTION, _unit_limits(**changes), clock_ns=clock
+    )
+
+
+def _projected_uncompressed(path: Path) -> list[int]:
+    metadata = pq.read_metadata(path)
+    return [
+        sum(metadata.row_group(group).column(index).total_uncompressed_size for index in (0, 1))
+        for group in range(metadata.num_row_groups)
+    ]
+
+
+def test_pinned_read_publishes_one_complete_result_with_an_exact_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _unit_source(tmp_path)
+    clock = _UnitClock()
+    built = _spy_results(monkeypatch, clock)
+
+    result = _read(source, clock)
+
+    assert result.complete is True
+    assert result.identity is source.expected.identity
+    assert result.projection is _UNIT_PROJECTION
+    assert result.frame.columns == ["timestamp", "unit_id"]
+    assert result.frame["timestamp"].cast(pl.Int64).to_list() == list(source.timestamps)
+    assert result.frame["unit_id"].to_list() == list(source.unit_ids)
+    size = source.path.stat().st_size
+    receipt = result.receipt
+    assert (receipt.source_size_bytes, receipt.total_read_bytes) == (size, size)
+    assert receipt.source_opens == len(source.path.parts)
+    assert (receipt.decoded_rows, receipt.output_rows, receipt.row_groups) == (6, 6, 2)
+    assert receipt.total_uncompressed_bytes == sum(_projected_uncompressed(source.path))
+    assert receipt.completed_ns == clock.readings[-1]
+    assert receipt.decoder == "pyarrow==" + pa.__version__
+    assert receipt.memory_basis == "UNENFORCED_PINNED_INPUT"
+    assert built == [len(clock.readings)]
+
+
+def test_pinned_read_batch_rows_bound_nothing(tmp_path: Path) -> None:
+    source = _unit_source(tmp_path)
+    single = _read(source, _UnitClock(), batch_rows=1)
+    wide = _read(source, _UnitClock(), batch_rows=64)
+    assert single.frame.equals(wide.frame)
+    assert single.receipt.decoded_rows == wide.receipt.decoded_rows == 6
+
+
+@pytest.mark.parametrize("limit", ["max_source_size_bytes", "max_total_read_bytes"])
+def test_pinned_read_size_is_refused_before_any_read(tmp_path: Path, limit: str) -> None:
+    source = _unit_source(tmp_path)
+    size = source.path.stat().st_size
+    with (
+        patch.object(os, "read", side_effect=AssertionError("os.read called")) as read_trap,
+        pytest.raises(PinnedReadRefused) as caught,
+    ):
+        _read(source, _UnitClock(), **{limit: size - 1})
+    assert caught.value.reason_code == "resource_limit"
+    read_trap.assert_not_called()
+
+
+def test_pinned_read_digest_is_verified_before_any_parser(tmp_path: Path) -> None:
+    source = _unit_source(tmp_path)
+    data = bytearray(source.path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    source.path.write_bytes(bytes(data))
+    traps = [
+        patch.object(pq, "read_metadata", side_effect=AssertionError("footer parsed")),
+        patch.object(pq, "ParquetFile", side_effect=AssertionError("file parsed")),
+        patch.object(pq, "read_table", side_effect=AssertionError("table decoded")),
+        patch.object(pa, "BufferReader", side_effect=AssertionError("buffer wrapped")),
+    ]
+    with ExitStack() as stack:
+        mocks = [stack.enter_context(trap) for trap in traps]
+        with pytest.raises(TimestampMetadataRefused) as caught:
+            _read(source, _UnitClock())
+    assert caught.value.args == ("file digest mismatch",)
+    for mock in mocks:
+        mock.assert_not_called()
+
+
+def test_pinned_read_is_exact_and_decodes_only_the_verified_buffer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _unit_source(tmp_path)
+    size = source.path.stat().st_size
+    owner = importlib.import_module("liq.store.timestamp_metadata")
+    real_pinned = owner._pinned_bytes
+    real_open, real_read = os.open, os.read
+    reads: list[tuple[int, int]] = []
+    verified: list[bool] = []
+
+    def guarded_open(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if verified:
+            raise AssertionError("source reopened after the digest")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def counted_read(descriptor: int, length: int) -> bytes:
+        data = real_read(descriptor, length)
+        reads.append((length, len(data)))
+        return data
+
+    def pinned(
+        root: Path,
+        identity: PinnedParquetFile,
+        maximum: int,
+        *,
+        budget: bounded_parquet._PinnedReadBudget | None = None,
+    ) -> bytes:
+        payload = real_pinned(root, identity, maximum, budget=budget)
+        source.path.write_bytes(b"UNIT replacement after the verified read")
+        verified.append(True)
+        return payload
+
+    monkeypatch.setattr(owner, "_pinned_bytes", pinned)
+    with (
+        patch.object(os, "open", side_effect=guarded_open),
+        patch.object(os, "read", side_effect=counted_read),
+    ):
+        result = _read(source, _UnitClock())
+    assert sum(returned for _, returned in reads) == size
+    assert all(returned > 0 for _, returned in reads)
+    assert result.receipt.total_read_bytes == size
+    assert result.frame["timestamp"].cast(pl.Int64).to_list() == list(source.timestamps)
+
+
+def _external_source(tmp_path: Path) -> _UnitSource:
+    base = _unit_source(tmp_path, name="unit-base.parquet")
+    metadata = pq.read_metadata(base.path)
+    metadata.set_file_path("unit-base.parquet")
+    path = tmp_path / "unit.parquet"
+    metadata.write_metadata_file(str(path))
+    identity = PinnedParquetFile("unit.parquet", _HARNESS_SHA256(path.read_bytes()).hexdigest())
+    return replace(base, path=path, expected=replace(base.expected, identity=identity))
+
+
+@pytest.mark.parametrize(
+    ("case", "error", "detail"),
+    [
+        ("footer-differs", TimestampMetadataRefused, "footer differs from admitted declaration"),
+        ("group-count", TimestampMetadataRefused, "footer differs from admitted declaration"),
+        ("missing-column", PinnedReadRefused, "invalid_contract"),
+        ("nested-column", PinnedReadRefused, "unsupported_mode"),
+        ("external-path", PinnedReadRefused, "unsupported_mode"),
+        ("not-utc", TimestampMetadataRefused, "timestamp schema must declare UTC"),
+        # INT96 timestamps read back without their zone, so the UTC gate refuses them first.
+        ("not-int64", TimestampMetadataRefused, "timestamp schema must declare UTC"),
+        ("group-uncompressed", PinnedReadRefused, "resource_limit"),
+        ("total-uncompressed", PinnedReadRefused, "resource_limit"),
+        ("unreadable-footer", TimestampMetadataRefused, "unreadable timestamp footer"),
+    ],
+)
+def test_pinned_read_declaration_gates_precede_any_decoder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    error: type[Exception],
+    detail: str,
+) -> None:
+    projection = _UNIT_PROJECTION
+    limits = _unit_limits()
+    match case:
+        case "external-path":
+            source = _external_source(tmp_path)
+        case "nested-column":
+            source = _unit_source(tmp_path, nested=True)
+            projection = replace(projection, columns=("timestamp", "unit_nested"))
+        case "not-utc":
+            source = _unit_source(tmp_path, timezone_name=None)
+        case "not-int64":
+            source = _unit_source(tmp_path, int96=True)
+        case "unreadable-footer":
+            source = _unit_source(tmp_path)
+            source.path.write_bytes(b"UNIT bytes that are not a parquet footer")
+            identity = PinnedParquetFile(
+                "unit.parquet", _HARNESS_SHA256(source.path.read_bytes()).hexdigest()
+            )
+            source = replace(source, expected=replace(source.expected, identity=identity))
+        case _:
+            source = _unit_source(tmp_path)
+    expected = source.expected
+    if case == "footer-differs":
+        first = replace(expected.row_groups[0], maximum_ns=1)
+        expected = replace(expected, row_groups=(first, expected.row_groups[1]))
+    elif case == "group-count":
+        expected = _unit_declaration(expected.identity, 6, 6)
+    elif case == "missing-column":
+        projection = replace(projection, columns=("timestamp", "unit_missing"))
+    elif case == "group-uncompressed":
+        limits = _unit_limits(
+            max_row_group_uncompressed_bytes=max(_projected_uncompressed(source.path)) - 1
+        )
+    elif case == "total-uncompressed":
+        limits = _unit_limits(
+            max_total_uncompressed_bytes=sum(_projected_uncompressed(source.path)) - 1
+        )
+    decoders = _trap_decoders(monkeypatch)
+    real_read = os.read
+    reads: list[int] = []
+
+    def counted_read(descriptor: int, length: int) -> bytes:
+        data = real_read(descriptor, length)
+        reads.append(len(data))
+        return data
+
+    clock = _UnitClock()
+    built = _spy_results(monkeypatch, clock)
+    with patch.object(os, "read", side_effect=counted_read), pytest.raises(error) as caught:
+        read_pinned_parquet(source.root, expected, projection, limits, clock_ns=clock)
+    refusal = caught.value
+    observed = refusal.reason_code if isinstance(refusal, PinnedReadRefused) else refusal.args[0]
+    assert observed == detail
+    assert sum(reads) == source.path.stat().st_size  # Gated on the verified whole buffer.
+    assert decoders == []
+    assert built == []
+
+
+def _mutating_decoder(
+    monkeypatch: pytest.MonkeyPatch, mutate: Callable[[int, pa.Table], pa.Table]
+) -> None:
+    real: Callable[..., pa.Table] = pq.ParquetFile.read_row_group
+
+    def read_row_group(
+        self: pq.ParquetFile, index: int, *args: object, **kwargs: object
+    ) -> pa.Table:
+        return mutate(index, real(self, index, *args, **kwargs))
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", read_row_group)
+
+
+def _first_group(change: Callable[[pa.Table], pa.Table]) -> Callable[[int, pa.Table], pa.Table]:
+    return lambda index, table: change(table) if index == 0 else table
+
+
+_UNIT_TS = pa.timestamp("ns", tz="UTC")
+
+
+@pytest.mark.parametrize(
+    ("case", "change", "detail"),
+    [
+        (
+            "short-group",
+            lambda t: t.slice(0, t.num_rows - 1),
+            "decoded rows differ from declaration",
+        ),
+        (
+            "null-timestamp",
+            lambda t: t.set_column(0, "timestamp", pa.array([None, 1, 2], type=_UNIT_TS)),
+            "null physical timestamp",
+        ),
+        (
+            "outside-extent",
+            lambda t: t.set_column(0, "timestamp", pa.array([0, 1, 3], type=_UNIT_TS)),
+            "decoded timestamp outside declaration",
+        ),
+        (
+            "extra-column",
+            lambda t: t.append_column("unit_extra", pa.array([0, 1, 2], type=pa.int64())),
+            "decoded schema differs from declaration",
+        ),
+        (
+            "missing-column",
+            lambda t: t.select(["timestamp"]),
+            "decoded schema differs from declaration",
+        ),
+        (
+            "reordered-columns",
+            lambda t: t.select(["unit_id", "timestamp"]),
+            "decoded schema differs from declaration",
+        ),
+        (
+            "changed-type",
+            lambda t: t.set_column(1, "unit_id", t.column(1).cast(pa.int32())),
+            "decoded schema differs from declaration",
+        ),
+    ],
+)
+def test_pinned_read_value_gates_precede_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    change: Callable[[pa.Table], pa.Table],
+    detail: str,
+) -> None:
+    source = _unit_source(tmp_path)
+    clock = _UnitClock()
+    built = _spy_results(monkeypatch, clock)
+    _mutating_decoder(monkeypatch, _first_group(change))
+    with pytest.raises(TimestampMetadataRefused) as caught:
+        _read(source, clock)
+    assert caught.value.args == (detail,)
+    assert built == []
+
+
+@pytest.mark.parametrize("fault", ["exception", "deadline"])
+def test_pinned_read_fault_after_the_first_group_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    source = _unit_source(tmp_path)
+    clock = _UnitClock()
+    built = _spy_results(monkeypatch, clock)
+
+    def after_first(index: int, table: pa.Table) -> pa.Table:
+        if index == 1 and fault == "exception":
+            raise pa.ArrowInvalid("UNIT decoder fault")
+        if index == 0 and fault == "deadline":
+            clock.crossed = True
+        return table
+
+    _mutating_decoder(monkeypatch, after_first)
+    with pytest.raises((TimestampMetadataRefused, PinnedReadRefused)) as caught:
+        _read(source, clock)
+    expected = ("unreadable timestamp pages",) if fault == "exception" else ("deadline_exceeded",)
+    assert caught.value.args == expected
+    assert all(type(argument) is str for argument in caught.value.args)
+    assert built == []
+
+
+@pytest.mark.parametrize("moment", ["entry", "before-decode", "after-decode"])
+def test_pinned_read_deadline_refuses_without_a_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    source = _unit_source(tmp_path)
+    clock = _UnitClock()
+    built = _spy_results(monkeypatch, clock)
+    decoded: list[int] = []
+    owner = importlib.import_module("liq.store.timestamp_metadata")
+    real_pinned = owner._pinned_bytes
+
+    def pinned(
+        root: Path,
+        identity: PinnedParquetFile,
+        maximum: int,
+        *,
+        budget: bounded_parquet._PinnedReadBudget | None = None,
+    ) -> bytes:
+        payload = real_pinned(root, identity, maximum, budget=budget)
+        clock.crossed = moment == "before-decode"
+        return payload
+
+    def after_last(index: int, table: pa.Table) -> pa.Table:
+        decoded.append(index)
+        clock.crossed = moment == "after-decode" and index == 1
+        return table
+
+    clock.crossed = moment == "entry"
+    monkeypatch.setattr(owner, "_pinned_bytes", pinned)
+    _mutating_decoder(monkeypatch, after_last)
+    with (
+        patch.object(os, "open", wraps=os.open) as opened,
+        pytest.raises(PinnedReadRefused) as caught,
+    ):
+        _read(source, clock)
+    assert caught.value.reason_code == "deadline_exceeded"
+    assert built == []
+    assert decoded == {"entry": [], "before-decode": [], "after-decode": [0, 1]}[moment]
+    if moment == "entry":
+        opened.assert_not_called()

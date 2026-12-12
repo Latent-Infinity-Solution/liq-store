@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from dataclasses import field as _footer_record_field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from struct import unpack_from
 from typing import TYPE_CHECKING, Literal
 
@@ -15,10 +15,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import polars as pl
+    import pyarrow as pa
 
     from liq.store.timestamp_metadata import (
         PinnedParquetFile,
         TimestampFileMetadata,
+        TimestampRowGroupMetadata,
         _PinnedSource,
         _PinnedSourceIdentity,
     )
@@ -129,11 +131,16 @@ class _PinnedReadBudget:
         self.check_deadline()
 
     def check_deadline(self) -> None:
+        self.now()
+
+    def now(self) -> int:
+        """Return one checked clock reading strictly before the deadline."""
         now = self.clock_ns()
         if type(now) is not int or now < 0:
             raise PinnedReadRefused("invalid_contract")
         if now >= self.limits.deadline_ns:
             raise PinnedReadRefused("deadline_exceeded")
+        return now
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,7 +539,10 @@ class _CompactWireCursor:
 
 @dataclass(frozen=True, slots=True)
 class PinnedReadReceipt:
-    """Completed I/O and decode counters; no live accumulator is returned."""
+    """Completed I/O and decode counters; no live accumulator is returned.
+
+    ``memory_basis`` records that decode memory rests on the pinned input, not on enforcement.
+    """
 
     source_size_bytes: int
     total_read_bytes: int
@@ -542,6 +552,8 @@ class PinnedReadReceipt:
     row_groups: int
     total_uncompressed_bytes: int
     completed_ns: int
+    decoder: str
+    memory_basis: Literal["UNENFORCED_PINNED_INPUT"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,7 +561,7 @@ class PinnedParquetRead:
     """Completed read envelope, published only after source-wide verification.
 
     The envelope and receipt are immutable; the frame remains a Polars value.
-    The refusal-only reader currently never constructs this result.
+    The reader constructs this result last, only after every gate has passed.
     """
 
     frame: pl.DataFrame
@@ -567,14 +579,181 @@ def read_pinned_parquet(
     *,
     clock_ns: Callable[[], int],
 ) -> PinnedParquetRead:
-    """Refuse unsupported enforcement before source access or callback execution."""
-    # This refusal-only slice never inspects the source or consults the clock.
-    _ = (root, expected, clock_ns)
-    if type(projection) is not ParquetProjection or type(limits) is not PinnedReadLimits:
+    """Read one pinned whole buffer; every gate precedes decode, then publication.
+
+    Recorded residuals, never enforcement: native decode and output-conversion allocation is
+    not bounded by this code or an OS cap; the deadline cannot interrupt a native call; and the
+    footer is parsed natively, after the whole-source digest is verified.
+    """
+    from liq.store.timestamp_metadata import TimestampMetadataRefused, _pinned_bytes
+
+    # (1) Contract and caller declarations, before any clock or filesystem callback.
+    budget = _PinnedReadBudget(limits, clock_ns=clock_ns)
+    interval = _pinned_declaration(root, expected, projection, budget)
+    # (2) Budgeted whole read: size is refused before reading, SHA-256 before any parser.
+    payload = _pinned_bytes(root, expected.identity, limits.max_source_size_bytes, budget=budget)
+    # (3) Declaration gates on the verified buffer, before any decoder call.
+    types, scale, projected_bytes = _pinned_footer_gate(payload, expected, projection, limits)
+
+    import polars as pl
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # (4) Projected decode of that one buffer; (5) value gates before publication.
+    tables: list[pa.Table] = []
+    try:
+        with pq.ParquetFile(pa.BufferReader(payload)) as source:
+            for group in expected.row_groups:
+                budget.check_deadline()
+                table = source.read_row_group(
+                    group.index, columns=list(projection.columns), use_threads=False
+                )
+                _pinned_value_gate(table, group, projection.columns, types, scale, interval)
+                tables.append(table)
+    except (pa.ArrowInvalid, pa.ArrowIOError, NotImplementedError) as exc:
+        raise TimestampMetadataRefused("unreadable timestamp pages") from exc
+    table = pa.concat_tables(tables)
+    frame = pl.DataFrame(table)
+    # (6) Final deadline check; the result is constructed last.
+    completed = budget.now()
+    receipt = PinnedReadReceipt(
+        len(payload),
+        budget.total_read_bytes,
+        budget.source_opens,
+        table.num_rows,
+        frame.height,
+        len(tables),
+        projected_bytes,
+        completed,
+        "pyarrow==" + pa.__version__,
+        "UNENFORCED_PINNED_INPUT",
+    )
+    return PinnedParquetRead(frame, expected.identity, receipt, projection, True)
+
+
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_TIMESTAMP_SCALE = {"ms": 1_000_000, "us": 1_000, "ns": 1}
+
+
+def _utc_ns(value: datetime) -> int:
+    delta = value - _UNIX_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def _pinned_declaration(
+    root: Path,
+    expected: TimestampFileMetadata,
+    projection: ParquetProjection,
+    budget: _PinnedReadBudget,
+) -> tuple[int, int]:
+    """Check every input-decidable contract; no clock or filesystem callback runs."""
+    from liq.store.timestamp_metadata import (
+        TimestampFileMetadata,
+        TimestampRowGroupMetadata,
+        _validate_pinned_source,
+    )
+
+    limits = budget.limits
+    if type(projection) is not ParquetProjection or type(expected) is not TimestampFileMetadata:
         raise PinnedReadRefused("invalid_contract")
     projection.__post_init__()
-    limits.__post_init__()
-    raise PinnedReadRefused("unsupported_mode")
+    _validate_pinned_source(root, expected.identity, limits.max_source_size_bytes, budget)
+    groups = expected.row_groups
+    if type(groups) is not tuple or type(expected.row_count) is not int:
+        raise PinnedReadRefused("invalid_contract")
+    if not 0 < len(groups) <= limits.max_row_groups or expected.row_count > min(
+        limits.max_decoded_rows, limits.max_output_rows
+    ):
+        raise PinnedReadRefused("resource_limit")
+    for position, group in enumerate(groups):
+        if (
+            type(group) is not TimestampRowGroupMetadata
+            or any(
+                type(value) is not int
+                for value in (group.index, group.row_count, group.minimum_ns, group.maximum_ns)
+            )
+            or group.index != position
+            or group.row_count <= 0
+            or group.minimum_ns > group.maximum_ns
+        ):
+            raise PinnedReadRefused("invalid_contract")
+    if sum(group.row_count for group in groups) != expected.row_count:
+        raise PinnedReadRefused("invalid_contract")
+    start, end = _utc_ns(projection.start_inclusive), _utc_ns(projection.end_exclusive)
+    # A projection narrower than the declared extent would need a row filter: unsupported.
+    if any(group.minimum_ns < start or group.maximum_ns >= end for group in groups):
+        raise PinnedReadRefused("unsupported_mode")
+    return start, end
+
+
+def _pinned_footer_gate(
+    payload: bytes,
+    expected: TimestampFileMetadata,
+    projection: ParquetProjection,
+    limits: PinnedReadLimits,
+) -> tuple[list[pa.DataType], int, int]:
+    """Gate the verified footer against the declaration and projection before any decode."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liq.store.timestamp_metadata import TimestampMetadataRefused, _inspect_file
+
+    try:
+        metadata = pq.read_metadata(pa.BufferReader(payload))
+        arrow = metadata.schema.to_arrow_schema()
+    except (pa.ArrowInvalid, pa.ArrowIOError, NotImplementedError) as exc:
+        raise TimestampMetadataRefused("unreadable timestamp footer") from exc
+    paths = [metadata.schema.column(index).path for index in range(metadata.num_columns)]
+    leaves: list[int] = []
+    for name in projection.columns:
+        if len(arrow.get_all_field_indices(name)) != 1:
+            raise PinnedReadRefused("invalid_contract")
+        if pa.types.is_nested(arrow.field(name).type) or paths.count(name) != 1:
+            raise PinnedReadRefused("unsupported_mode")
+        leaves.append(paths.index(name))
+    if metadata.num_row_groups != len(expected.row_groups):
+        raise TimestampMetadataRefused("footer differs from admitted declaration")
+    groups = [metadata.row_group(index) for index in range(metadata.num_row_groups)]
+    if any(group.column(leaf).file_path for group in groups for leaf in leaves):
+        raise PinnedReadRefused("unsupported_mode")
+    if _inspect_file(payload, expected.identity, limits.max_row_groups) != expected:
+        raise TimestampMetadataRefused("footer differs from admitted declaration")
+    sizes = [sum(group.column(leaf).total_uncompressed_size for leaf in leaves) for group in groups]
+    if (
+        max(sizes) > limits.max_row_group_uncompressed_bytes
+        or sum(sizes) > limits.max_total_uncompressed_bytes
+    ):
+        raise PinnedReadRefused("resource_limit")
+    types = [arrow.field(name).type for name in projection.columns]
+    return types, _TIMESTAMP_SCALE[arrow.field("timestamp").type.unit], sum(sizes)
+
+
+def _pinned_value_gate(
+    table: pa.Table,
+    group: TimestampRowGroupMetadata,
+    columns: tuple[str, ...],
+    types: list[pa.DataType],
+    scale: int,
+    interval: tuple[int, int],
+) -> None:
+    """Refuse a decoded group that differs from its declaration; rows are never filtered."""
+    import pyarrow as pa
+
+    from liq.store.timestamp_metadata import TimestampMetadataRefused
+
+    if table.num_rows != group.row_count:
+        raise TimestampMetadataRefused("decoded rows differ from declaration")
+    if table.column_names != list(columns) or table.schema.types != types:
+        raise TimestampMetadataRefused("decoded schema differs from declaration")
+    stamps = table.column("timestamp")
+    if stamps.null_count:
+        raise TimestampMetadataRefused("null physical timestamp")
+    # Stored values compare exactly; the row count is already bounded by the declaration.
+    stored = stamps.cast(pa.int64()).to_pylist()
+    low, high = min(stored) * scale, max(stored) * scale
+    start, end = interval
+    if low < max(group.minimum_ns, start) or high > group.maximum_ns or high >= end:
+        raise TimestampMetadataRefused("decoded timestamp outside declaration")
 
 
 _FooterKind = Literal[
