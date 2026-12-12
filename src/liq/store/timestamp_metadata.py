@@ -31,6 +31,12 @@ class PinnedParquetFile:
 
 
 @dataclass(frozen=True, slots=True)
+class StatPinnedParquetFile:
+    path: str
+    stat_identity: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
 class TimestampRowGroupMetadata:
     index: int
     row_count: int
@@ -69,27 +75,9 @@ def _pinned_bytes(
     budget: _PinnedReadBudget | None = None,
 ) -> bytes:
     with _pinned_source(root, identity, maximum, budget=budget) as source:
-        if (
-            budget is not None
-            and source.size > budget.limits.max_total_read_bytes - budget.total_read_bytes
-        ):
-            raise PinnedReadRefused("resource_limit")
-        chunks: list[bytes] = []
-        remaining = source.size
-        while remaining:
-            request_size = (
-                budget.before_read(remaining) if budget is not None else min(remaining, 1024 * 1024)
-            )
-            chunk = os.read(source.borrow_fd(), request_size)
-            if budget is not None:
-                budget.record_read(len(chunk))
-            if not chunk:
-                raise TimestampMetadataRefused("file truncated")
-            chunks.append(chunk)
-            remaining -= len(chunk)
+        payload = _source_bytes(source)
         if budget is None and os.read(source.borrow_fd(), 1):
             raise TimestampMetadataRefused("file grew")
-    payload = b"".join(chunks)
     if budget is not None:
         budget.check_deadline()
     digest = hashlib.sha256(payload).hexdigest()
@@ -98,6 +86,51 @@ def _pinned_bytes(
     if digest != identity.sha256:
         raise TimestampMetadataRefused("file digest mismatch")
     return payload
+
+
+def _source_bytes(source: _PinnedSource) -> bytes:
+    budget = source.budget
+    if (
+        budget is not None
+        and source.size > budget.limits.max_total_read_bytes - budget.total_read_bytes
+    ):
+        raise PinnedReadRefused("resource_limit")
+    chunks: list[bytes] = []
+    remaining = source.size
+    while remaining:
+        request_size = (
+            budget.before_read(remaining) if budget is not None else min(remaining, 1024 * 1024)
+        )
+        chunk = os.read(source.borrow_fd(), request_size)
+        if budget is not None:
+            budget.record_read(len(chunk))
+        if not chunk:
+            raise TimestampMetadataRefused("file truncated")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def acquire_timestamp_metadata(
+    root: Path,
+    expected: StatPinnedParquetFile,
+    *,
+    max_row_groups: int,
+) -> TimestampFileMetadata:
+    if not root.is_absolute() or ".." in root.parts:
+        raise TimestampMetadataRefused("root path must be absolute")
+    maximum = expected.stat_identity[2]
+    if (
+        type(maximum) is not int
+        or maximum <= 0
+        or type(max_row_groups) is not int
+        or max_row_groups <= 0
+    ):
+        raise TimestampMetadataRefused("metadata budgets must be positive integers")
+    with _pinned_source(root, expected, maximum, budget=None) as source:
+        payload = _source_bytes(source)
+    identity = PinnedParquetFile(expected.path, hashlib.sha256(payload).hexdigest())
+    return _inspect_file(payload, identity, max_row_groups)
 
 
 def _inspect_file(
@@ -243,7 +276,7 @@ class _PinnedSource:
 
 def _validate_pinned_source(
     root: Path,
-    identity: PinnedParquetFile,
+    identity: PinnedParquetFile | StatPinnedParquetFile,
     maximum: int,
     budget: _PinnedReadBudget | None,
 ) -> tuple[str, ...]:
@@ -308,7 +341,7 @@ def _retain_pinned_cleanup_error(
 @contextmanager
 def _pinned_source(
     root: Path,
-    identity: PinnedParquetFile,
+    identity: PinnedParquetFile | StatPinnedParquetFile,
     maximum: int,
     *,
     budget: _PinnedReadBudget | None,
@@ -338,6 +371,16 @@ def _pinned_source(
                 budget.check_deadline()
         if budget is not None:
             budget.before_open()
+        if isinstance(identity, StatPinnedParquetFile):
+            named = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(named.st_mode)
+                or named.st_nlink != 1
+                or _stat_identity(named) != identity.stat_identity
+            ):
+                raise TimestampMetadataRefused(
+                    "named file identity differs from the acquisition record"
+                )
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         if budget is not None:
             budget.check_deadline()
@@ -346,6 +389,13 @@ def _pinned_source(
             budget.check_deadline()
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise TimestampMetadataRefused("file must be regular singly linked")
+        if (
+            isinstance(identity, StatPinnedParquetFile)
+            and _stat_identity(before) != identity.stat_identity
+        ):
+            raise TimestampMetadataRefused(
+                "opened file identity differs from the acquisition record"
+            )
         if budget is not None and before.st_size > min(
             maximum, budget.limits.max_source_size_bytes
         ):
