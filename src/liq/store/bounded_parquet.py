@@ -48,11 +48,12 @@ class PinnedReadRefused(StorageError):
 
 @dataclass(frozen=True, slots=True)
 class ParquetProjection:
-    """Unique scalar column names and an explicit half-open UTC interval."""
+    """Half-open UTC projection. Supplying exact_types requires the entire ordered schema."""
 
     columns: tuple[str, ...]
     start_inclusive: datetime
     end_exclusive: datetime
+    exact_types: tuple[pa.DataType, ...] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -68,6 +69,15 @@ class ParquetProjection:
                 raise PinnedReadRefused("invalid_contract")
         if self.start_inclusive >= self.end_exclusive:
             raise PinnedReadRefused("invalid_contract")
+        if self.exact_types is not None:
+            import pyarrow as pa
+
+            if (
+                type(self.exact_types) is not tuple
+                or len(self.exact_types) != len(self.columns)
+                or any(not isinstance(item, pa.DataType) for item in self.exact_types)
+            ):
+                raise PinnedReadRefused("invalid_contract")
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,6 +714,12 @@ def _pinned_footer_gate(
     except (pa.ArrowInvalid, pa.ArrowIOError, NotImplementedError) as exc:
         raise TimestampMetadataRefused("unreadable timestamp footer") from exc
     paths = [metadata.schema.column(index).path for index in range(metadata.num_columns)]
+    if projection.exact_types is not None and (
+        tuple(arrow.names) != projection.columns
+        or tuple(paths) != projection.columns
+        or tuple(arrow.types) != projection.exact_types
+    ):
+        raise PinnedReadRefused("invalid_contract")
     leaves: list[int] = []
     for name in projection.columns:
         if len(arrow.get_all_field_indices(name)) != 1:

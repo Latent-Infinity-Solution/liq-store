@@ -11971,6 +11971,55 @@ def _projected_uncompressed(path: Path) -> list[int]:
     ]
 
 
+@pytest.mark.parametrize("nested", [True, False])
+def test_exact_schema_refuses_extras_before_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    source = _unit_source(tmp_path, nested=nested)
+    columns = ("timestamp", "unit_id") if nested else ("timestamp",)
+    projection = replace(
+        _UNIT_PROJECTION,
+        columns=columns,
+        exact_types=(pa.timestamp("ns", tz="UTC"), pa.int64())[: len(columns)],
+    )
+    calls = _trap_decoders(monkeypatch)
+    with pytest.raises(PinnedReadRefused, match="invalid_contract"):
+        read_pinned_parquet(
+            source.root, source.expected, projection, _unit_limits(), clock_ns=_UnitClock()
+        )
+    assert calls == []
+
+
+def test_exact_schema_checks_type_and_order_before_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _unit_source(tmp_path)
+    stamp = pa.timestamp("ns", tz="UTC")
+    exact = replace(_UNIT_PROJECTION, exact_types=(stamp, pa.int64()))
+    result = read_pinned_parquet(
+        source.root, source.expected, exact, _unit_limits(), clock_ns=_UnitClock()
+    )
+    assert result.projection == exact
+    assert result.frame.columns == list(exact.columns)
+    calls = _trap_decoders(monkeypatch)
+    for projection in (
+        replace(exact, exact_types=(stamp, pa.int32())),
+        replace(exact, columns=("unit_id", "timestamp"), exact_types=(pa.int64(), stamp)),
+    ):
+        with pytest.raises(PinnedReadRefused, match="invalid_contract"):
+            read_pinned_parquet(
+                source.root, source.expected, projection, _unit_limits(), clock_ns=_UnitClock()
+            )
+    assert calls == []
+
+
+def test_exact_schema_requires_one_arrow_type_per_column() -> None:
+    with pytest.raises(PinnedReadRefused, match="invalid_contract"):
+        replace(_UNIT_PROJECTION, exact_types=(pa.int64(),))
+    with pytest.raises(PinnedReadRefused, match="invalid_contract"):
+        replace(_UNIT_PROJECTION, exact_types=cast(tuple[pa.DataType, ...], ("x", "y")))
+
+
 def test_pinned_read_publishes_one_complete_result_with_an_exact_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
