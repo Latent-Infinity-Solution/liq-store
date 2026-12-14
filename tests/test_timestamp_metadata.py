@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,49 @@ def empty_file(tmp_path: Path) -> tuple[Path, PinnedParquetFile]:
     return tmp_path, PinnedParquetFile(
         "metadata/empty.parquet", hashlib.sha256(path.read_bytes()).hexdigest()
     )
+
+
+@pytest.mark.parametrize("mode", ["stat", "combined", "digest"])
+@pytest.mark.parametrize("redirect", [True, False])
+def test_anchored_directory_flags_and_ancestor_refusal(empty_file, monkeypatch, mode, redirect):
+    root, digest = empty_file
+    path = root / digest.path
+    info = path.stat()
+    pin = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if redirect:
+        other = root / "other"
+        path.parent.rename(other)
+        path.parent.symlink_to(other, target_is_directory=True)
+    opened = []
+    original_open = os.open
+
+    def watch(name, flags, *args, **kwargs):
+        opened.append((name, flags))
+        return original_open(name, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", watch)
+        with pytest.raises(OSError if redirect else TimestampMetadataRefused):
+            if mode == "stat":
+                timestamp_metadata.acquire_timestamp_metadata(
+                    root,
+                    timestamp_metadata.StatPinnedParquetFile(digest.path, pin),
+                    max_row_groups=1,
+                )
+            else:
+                expected = (
+                    timestamp_metadata.StatDigestPinnedParquetFile(digest.path, digest.sha256, pin)
+                    if mode == "combined"
+                    else digest
+                )
+                inspect_timestamp_metadata(
+                    root, (expected,), max_files=1, max_file_bytes=100000, max_row_groups=1
+                )
+    flags = os.O_RDONLY if mode == "digest" else getattr(os, "O_SEARCH", os.O_RDONLY)
+    assert [name for name, _ in opened] == list(path.parts[: -1 if redirect else None])
+    for name, actual in opened:
+        if name != path.name:
+            assert actual == flags | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 def test_empty_schema_file_is_unverified_without_page_reads(empty_file, monkeypatch) -> None:

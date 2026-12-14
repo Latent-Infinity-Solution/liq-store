@@ -37,6 +37,19 @@ class StatPinnedParquetFile:
 
 
 @dataclass(frozen=True, slots=True)
+class StatDigestPinnedParquetFile(PinnedParquetFile):
+    stat_identity: tuple[int, int, int, int, int]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.stat_identity) is not tuple
+            or len(self.stat_identity) != 5
+            or any(type(value) is not int or value <= 0 for value in self.stat_identity)
+        ):
+            raise TimestampMetadataRefused("invalid stat identity")
+
+
+@dataclass(frozen=True, slots=True)
 class TimestampRowGroupMetadata:
     index: int
     row_count: int
@@ -352,16 +365,21 @@ def _pinned_source(
     source: _PinnedSource | None = None
     primary: BaseException | None = None
     cleanup_errors: list[BaseException] = []
+    directory_flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    if isinstance(identity, (StatPinnedParquetFile, StatDigestPinnedParquetFile)):
+        directory_flags |= getattr(os, "O_SEARCH", os.O_RDONLY)
+    else:
+        directory_flags |= os.O_RDONLY
     try:
         if budget is not None:
             budget.before_open()
-        parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.open("/", directory_flags)
         if budget is not None:
             budget.check_deadline()
         for part in parts[:-1]:
             if budget is not None:
                 budget.before_open()
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            child = os.open(part, directory_flags, dir_fd=parent)
             previous = parent
             parent = child
             close_error = _close_pinned_source(previous)
@@ -371,7 +389,7 @@ def _pinned_source(
                 budget.check_deadline()
         if budget is not None:
             budget.before_open()
-        if isinstance(identity, StatPinnedParquetFile):
+        if isinstance(identity, (StatPinnedParquetFile, StatDigestPinnedParquetFile)):
             named = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
             if (
                 not stat.S_ISREG(named.st_mode)
@@ -390,7 +408,7 @@ def _pinned_source(
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise TimestampMetadataRefused("file must be regular singly linked")
         if (
-            isinstance(identity, StatPinnedParquetFile)
+            isinstance(identity, (StatPinnedParquetFile, StatDigestPinnedParquetFile))
             and _stat_identity(before) != identity.stat_identity
         ):
             raise TimestampMetadataRefused(

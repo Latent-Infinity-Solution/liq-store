@@ -36,6 +36,7 @@ from liq.store.bounded_parquet import (
 from liq.store.exceptions import DataCorruptionError, StorageError
 from liq.store.timestamp_metadata import (
     PinnedParquetFile,
+    StatDigestPinnedParquetFile,
     TimestampFileMetadata,
     TimestampMetadataRefused,
     TimestampRowGroupMetadata,
@@ -11988,6 +11989,64 @@ def test_exact_schema_refuses_extras_before_decode(
             source.root, source.expected, projection, _unit_limits(), clock_ns=_UnitClock()
         )
     assert calls == []
+
+
+@pytest.mark.parametrize("identity", [(1, 2, 3, 4), (1, 2, 3, 4, True), (1, 2, 0, 4, 5), [1] * 5])
+def test_combined_pin_requires_five_positive_integers(identity) -> None:
+    with pytest.raises(TimestampMetadataRefused, match="stat identity"):
+        StatDigestPinnedParquetFile("unit.parquet", "0" * 64, identity)
+
+
+@pytest.mark.parametrize("change", ["none", "earlier", "at_open", "digest"])
+def test_pinned_projection_checks_both_descriptor_and_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    source = _unit_source(tmp_path)
+    original = source.expected.identity
+    info = source.path.stat()
+    identity = StatDigestPinnedParquetFile(
+        original.path,
+        "0" * 64 if change == "digest" else original.sha256,
+        (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+    )
+    expected = replace(source.expected, identity=identity)
+    projection = replace(_UNIT_PROJECTION, columns=("timestamp",))
+
+    def read():
+        return read_pinned_parquet(
+            source.root, expected, projection, _unit_limits(), clock_ns=_UnitClock()
+        )
+
+    if change == "none":
+        result = read()
+        assert result.identity == identity
+        assert result.frame.columns == ["timestamp"]
+        return
+
+    if change == "digest":
+        monkeypatch.setattr(pq, "read_metadata", lambda *_: pytest.fail("parsed unverified bytes"))
+        with pytest.raises(TimestampMetadataRefused, match="digest"):
+            read()
+        return
+
+    other = tmp_path / "other.parquet"
+    other.write_bytes(source.path.read_bytes())
+    assert other.stat().st_ino != info.st_ino
+    if change == "earlier":
+        other.replace(source.path)
+    else:
+        original_open = os.open
+
+        def swap_before_open(name, *args, **kwargs):
+            if name == original.path:
+                other.replace(source.path)
+            return original_open(name, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", swap_before_open)
+    monkeypatch.setattr(os, "read", lambda *_: pytest.fail("read a substituted file"))
+    reason = "named file identity" if change == "earlier" else "opened file identity"
+    with pytest.raises(TimestampMetadataRefused, match=reason):
+        read()
 
 
 def test_exact_schema_checks_type_and_order_before_decode(
