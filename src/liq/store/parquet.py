@@ -364,8 +364,10 @@ class ParquetStore:
 
             with self._partition_lock(key_path):
                 temp_path = key_path.parent / f".{key_path.name}.tmp.{uuid4().hex[:8]}"
+                old_path = key_path.parent / f".{key_path.name}.old.{uuid4().hex[:8]}"
 
                 write_succeeded = False
+                old_aside = False
                 try:
                     temp_path.mkdir(parents=True, exist_ok=True)
 
@@ -493,16 +495,30 @@ class ParquetStore:
                         )
                         self._write_chunked(merged, temp_path)
 
-                    # Atomic swap
+                    # Swap: move the old tree aside, move the new one in, delete the old
+                    # last, so a failure at any step leaves one complete tree on disk.
                     if key_path.exists():
-                        shutil.rmtree(key_path)
-                    temp_path.rename(key_path)
+                        key_path.rename(old_path)
+                        old_aside = True
+                    try:
+                        temp_path.rename(key_path)
+                    except BaseException:
+                        if old_aside:
+                            old_path.rename(key_path)  # if this raises, both trees are kept
+                            old_aside = False
+                        raise
 
                     logger.info("Wrote %d rows to %s", len(data), key)
                     write_succeeded = True
+                    if old_aside:
+                        try:
+                            shutil.rmtree(old_path)
+                        except OSError as exc:
+                            logger.warning("Could not remove replaced tree %s: %s", old_path, exc)
 
                 finally:
-                    if not write_succeeded and temp_path.exists():
+                    # Never delete the new tree while the old one is out of place.
+                    if not write_succeeded and not old_aside and temp_path.exists():
                         shutil.rmtree(temp_path)
 
         except (PathTraversalError, ConcurrentWriteError, SchemaCompatibilityError):
@@ -687,10 +703,7 @@ class ParquetStore:
                 return self._read_batched(parquet_files, columns, start, end, batch_size)
 
             # Use streaming engine if requested (memory-efficient for large datasets)
-            result = cast(
-                pl.DataFrame,
-                lf.collect(engine="streaming") if streaming else lf.collect(),
-            )
+            result = lf.collect(engine="streaming") if streaming else lf.collect()
             logger.debug("Read %d rows from %s", result.height, key)
             return result
 
@@ -872,8 +885,12 @@ class ParquetStore:
             return MultiReadResult(data=pl.DataFrame(), missing_keys=missing)
 
         select_cols = list(columns) if columns else None
+        # Identifiers cannot be bound as parameters; double embedded quotes so a
+        # name stays one quoted identifier.
         select_list = (
-            ", ".join(f'p."{c}"' for c in select_cols) if select_cols else "p.* EXCLUDE (filename)"
+            ", ".join('p."{}"'.format(c.replace('"', '""')) for c in select_cols)
+            if select_cols
+            else "p.* EXCLUDE (filename)"
         )
         all_files = [path for path, _symbol in file_symbols]
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import duckdb
 import polars as pl
 import pytest
 
@@ -96,6 +97,17 @@ class TestReadMultiCorrectness:
             columns=["timestamp", "close"],
         ).data
         assert set(df.columns) == {"timestamp", "close", "symbol"}
+
+    def test_column_name_cannot_inject_sql(self, store: ParquetStore) -> None:
+        # Unescaped, this name closes the quoted identifier and adds a literal column.
+        _seed(store, ["AAPL"])
+        with pytest.raises(duckdb.BinderException):
+            store.read_multi(
+                [_key("AAPL")],
+                start=datetime(2024, 6, 3, tzinfo=UTC),
+                end=datetime(2024, 6, 4, tzinfo=UTC),
+                columns=['close", 1 AS "injected'],
+            )
 
 
 # ----- missing-key tolerance ------------------------------------------------

@@ -76,6 +76,9 @@ markers = [
 [tool.coverage.run]
 source = ["src/liq/store"]
 branch = true
+# Tests trap global os/Path calls; 3.14's default sys.monitoring core reads
+# source files lazily inside those traps, so keep the C tracer.
+core = "ctrace"
 
 [tool.coverage.report]
 exclude_lines = [
@@ -92,6 +95,16 @@ exclude_lines = [
 extra-paths = ["./src"]
 
 [tool.ty.rules]
+
+# liq-experiments' query capture pins these files by sha256, so they cannot carry
+# inline suppressions; the diagnostics are a deprecated Iterator return and
+# pyarrow's optional __version__.
+[[tool.ty.overrides]]
+include = ["src/liq/store/bounded_parquet.py", "src/liq/store/timestamp_metadata.py"]
+
+[tool.ty.overrides.rules]
+deprecated = "ignore"
+unsupported-operator = "ignore"
 
 [tool.ruff]
 line-length = 100

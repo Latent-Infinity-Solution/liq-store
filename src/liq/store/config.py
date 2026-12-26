@@ -45,7 +45,7 @@ def load_parquet_config_from_env(env: Mapping[str, str] | None = None) -> Parque
 
     return ParquetStoreConfig(
         target_rows_per_file=target_rows,
-        compression=compression,  # type: ignore[arg-type]
+        compression=compression,  # ty: ignore[invalid-argument-type]  # env string passed unvalidated, as before
         compression_level=compression_level,
         lock_timeout_seconds=lock_timeout,
     )

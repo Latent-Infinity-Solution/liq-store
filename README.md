@@ -41,19 +41,21 @@ from liq.store import ParquetStore, key_builder
 store = ParquetStore("./data")
 
 # Create sample OHLCV data
-df = pl.DataFrame({
-    "timestamp": [
-        datetime(2024, 1, 1, 10, 0, tzinfo=UTC),
-        datetime(2024, 1, 1, 10, 1, tzinfo=UTC),
-        datetime(2024, 1, 1, 10, 2, tzinfo=UTC),
-    ],
-    "symbol": ["EUR_USD"] * 3,
-    "open": [1.1000, 1.1005, 1.1010],
-    "high": [1.1010, 1.1015, 1.1020],
-    "low": [1.0995, 1.1000, 1.1005],
-    "close": [1.1005, 1.1010, 1.1015],
-    "volume": [1000, 1500, 1200],
-})
+df = pl.DataFrame(
+    {
+        "timestamp": [
+            datetime(2024, 1, 1, 10, 0, tzinfo=UTC),
+            datetime(2024, 1, 1, 10, 1, tzinfo=UTC),
+            datetime(2024, 1, 1, 10, 2, tzinfo=UTC),
+        ],
+        "symbol": ["EUR_USD"] * 3,
+        "open": [1.1000, 1.1005, 1.1010],
+        "high": [1.1010, 1.1015, 1.1020],
+        "low": [1.0995, 1.1000, 1.1005],
+        "close": [1.1005, 1.1010, 1.1015],
+        "volume": [1000, 1500, 1200],
+    }
+)
 
 # Write data (provider-prefixed + standardized bars key)
 store.write(f"oanda/{key_builder.bars('EUR_USD', '1m')}", df)
@@ -67,15 +69,17 @@ print(result)
 
 ```python
 # Append new data (automatically deduplicates by timestamp/symbol/provider when present)
-new_data = pl.DataFrame({
-    "timestamp": [datetime(2024, 1, 1, 10, 3, tzinfo=UTC)],
-    "symbol": ["EUR_USD"],
-    "open": [1.1015],
-    "high": [1.1025],
-    "low": [1.1010],
-    "close": [1.1020],
-    "volume": [1100],
-})
+new_data = pl.DataFrame(
+    {
+        "timestamp": [datetime(2024, 1, 1, 10, 3, tzinfo=UTC)],
+        "symbol": ["EUR_USD"],
+        "open": [1.1015],
+        "high": [1.1025],
+        "low": [1.1010],
+        "close": [1.1020],
+        "volume": [1100],
+    }
+)
 
 store.write(f"oanda/{key_builder.bars('EUR_USD', '1m')}", new_data, mode="append")
 ```
@@ -118,7 +122,7 @@ from liq.store import ParquetStore, ParquetStoreConfig
 config = ParquetStoreConfig(
     target_rows_per_file=100_000,  # Rows per Parquet file
     compression="zstd",
-    compression_level=6,           # Higher = more compression, slower
+    compression_level=6,  # Higher = more compression, slower
     lock_timeout_seconds=60,
 )
 
